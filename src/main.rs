@@ -1,14 +1,17 @@
 mod bar;
+#[cfg(all(target_os = "macos", feature = "trace"))]
+mod block;
 mod cloudflare;
 mod mlab;
 mod router;
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", feature = "trace"))]
 mod trace;
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", feature = "wifi"))]
 mod wifi;
 
 use std::future::Future;
 use std::io::{IsTerminal, Write};
+use std::net::Ipv4Addr;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -19,7 +22,7 @@ use clap::Parser;
 use futures_util::FutureExt;
 use futures_util::future::BoxFuture;
 use reqwest::Client;
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", feature = "trace"))]
 use tokio::task::JoinHandle;
 use tokio::task::JoinSet;
 use tokio::time::MissedTickBehavior;
@@ -45,12 +48,12 @@ struct Args {
     /// Minimum latency samples per ping phase; each phase also runs for at least 2 seconds.
     #[arg(long, default_value_t = 10)]
     pings: usize,
-    #[cfg(target_os = "macos")]
+    #[cfg(all(target_os = "macos", feature = "trace"))]
     #[command(subcommand)]
     command: Option<Command>,
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", feature = "trace"))]
 #[derive(clap::Subcommand, Debug)]
 enum Command {
     /// Show each hop on the route to the test server and the delay it adds, instead of testing speed.
@@ -133,7 +136,10 @@ async fn main() -> Result<()> {
     // Restored when this guard drops, which covers normal exit and errors; Ctrl-C bypasses
     // drop, so a signal handler restores it explicitly before exiting.
     let _cursor = HiddenCursor::new();
-    #[cfg_attr(not(target_os = "macos"), allow(unused_variables))]
+    #[cfg_attr(
+        not(all(target_os = "macos", feature = "trace")),
+        allow(unused_variables)
+    )]
     let exit_on_ctrl_c = tokio::spawn(async {
         if tokio::signal::ctrl_c().await.is_ok() {
             if std::io::stdout().is_terminal() {
@@ -145,19 +151,22 @@ async fn main() -> Result<()> {
         }
     });
 
-    #[cfg(target_os = "macos")]
+    #[cfg(all(target_os = "macos", feature = "trace"))]
     if let Some(Command::Trace) = args.command {
         return run_trace(args.cloudflare, &exit_on_ctrl_c).await;
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(all(target_os = "macos", feature = "wifi"))]
     if let Some(wifi) = wifi::Wifi::current(router::default_interface().as_deref()) {
         for (label, text) in wifi.lines() {
             print_line(label, &text);
         }
     }
-    // The internet tests don't depend on the router answering, so carry on if it doesn't.
-    if let Err(e) = run_ping(ROUTER_PING, args.pings, router_probe()).await {
+    // Skipped where the gateway can't be found, such as on a VPN or an unsupported system. The
+    // internet tests don't depend on the router answering, so carry on if it doesn't.
+    if let Some(gateway) = router::default_gateway()
+        && let Err(e) = run_ping(ROUTER_PING, args.pings, router_probe(gateway)).await
+    {
         print_line(ROUTER_PING, &e.to_string());
     }
 
@@ -219,7 +228,7 @@ async fn connect(use_cloudflare: bool) -> Result<(Client, Backend)> {
 
 /// Finds the server, then traces the route to it. Ctrl+C exits as usual until the trace starts,
 /// and then stops the trace and keeps its results.
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", feature = "trace"))]
 async fn run_trace(use_cloudflare: bool, exit_on_ctrl_c: &JoinHandle<()>) -> Result<()> {
     let (_, backend) = connect(use_cloudflare).await?;
     let url = reqwest::Url::parse(&backend.ping_url()).context("server url")?;
@@ -273,10 +282,11 @@ async fn http_probe(
     Ok(get)
 }
 
-/// Finds the router, then returns a probe that opens a TCP connection to it.
-async fn router_probe()
--> Result<impl Fn() -> BoxFuture<'static, Result<()>> + Send + Sync + 'static> {
-    let addr = router::locate().await?;
+/// Finds a port the router answers on, then returns a probe that opens a TCP connection to it.
+async fn router_probe(
+    gateway: Ipv4Addr,
+) -> Result<impl Fn() -> BoxFuture<'static, Result<()>> + Send + Sync + 'static> {
+    let addr = router::locate(gateway).await?;
     Ok(move || router::probe(addr).boxed())
 }
 

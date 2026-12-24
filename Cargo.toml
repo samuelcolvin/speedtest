@@ -10,8 +10,15 @@ clap = { version = "4", features = ["derive"] }
 futures-util = "0.3"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream", "http2", "json"] }
 serde = { version = "1.0.229", features = ["derive"] }
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync", "signal", "net", "process"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync", "signal", "net"] }
 tokio-tungstenite = { version = "0.30.0", features = ["rustls-tls-webpki-roots"] }
+
+[features]
+default = ["trace", "wifi"]
+# The `speedtest trace` command. Has no effect except on macOS.
+trace = ["dep:libc", "dep:socket2", "tokio/process"]
+# Show details of the Wi-Fi connection. Has no effect except on macOS.
+wifi = ["dep:objc2-core-wlan", "dep:objc2-foundation"]
 
 [lints.clippy]
 # in general we lint against the pedantic group, but we will whitelist
@@ -25,7 +32,7 @@ similar_names = "allow"
 too_many_lines = "allow"
 
 [target.'cfg(target_os = "macos")'.dependencies]
-libc = "0.2.192"
-objc2-core-wlan = "0.3.2"
-objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSEnumerator", "NSSet"] }
-socket2 = "0.6.5"
+libc = { version = "0.2.192", optional = true }
+objc2-core-wlan = { version = "0.3.2", optional = true }
+objc2-foundation = { version = "0.3.2", optional = true, default-features = false, features = ["std", "NSEnumerator", "NSSet"] }
+socket2 = { version = "0.6.5", optional = true }

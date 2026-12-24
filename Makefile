@@ -35,6 +35,7 @@ format: format-rs format-md ## Format Rust and markdown
 .PHONY: check
 check: .cargo ## Check Rust code with clippy
 	cargo clippy --all-targets -- -D warnings
+	cargo clippy --all-targets --no-default-features -- -D warnings
 
 .PHONY: lint-md
 lint-md: .uv ## Check markdown formatting with mdformat

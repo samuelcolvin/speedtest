@@ -13,9 +13,8 @@ const FIND_TIMEOUT: Duration = Duration::from_secs(1);
 /// Longer than the kernel's 1 s SYN retransmit, so one lost packet is a slow sample, not an error.
 const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 
-/// Returns the first address on the default gateway that answers a TCP connection attempt.
-pub async fn locate() -> Result<SocketAddr> {
-    let gateway = default_gateway().context("no default gateway found")?;
+/// Returns the first address on `gateway` that answers a TCP connection attempt.
+pub async fn locate(gateway: Ipv4Addr) -> Result<SocketAddr> {
     for port in PORTS {
         let addr = SocketAddr::from((gateway, port));
         if connect(addr, FIND_TIMEOUT).await.is_ok() {
@@ -41,6 +40,7 @@ async fn connect(addr: SocketAddr, timeout: Duration) -> Result<()> {
     }
 }
 
+/// The IPv4 address of the default gateway, or `None` if there isn't one or it can't be read.
 #[cfg(target_os = "macos")]
 pub fn default_gateway() -> Option<Ipv4Addr> {
     // A VPN's default route has no gateway address, so parsing fails and there is no router.
@@ -50,7 +50,7 @@ pub fn default_gateway() -> Option<Ipv4Addr> {
 }
 
 /// The name of the network interface that carries the default route, such as `en0`.
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", feature = "wifi"))]
 pub fn default_interface() -> Option<String> {
     route_get_field(&route_get_default()?, "interface").map(str::to_owned)
 }
@@ -65,12 +65,12 @@ fn route_get_default() -> Option<String> {
 }
 
 #[cfg(target_os = "linux")]
-fn default_gateway() -> Option<Ipv4Addr> {
+pub fn default_gateway() -> Option<Ipv4Addr> {
     parse_proc_route(&std::fs::read_to_string("/proc/net/route").ok()?)
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-fn default_gateway() -> Option<Ipv4Addr> {
+pub fn default_gateway() -> Option<Ipv4Addr> {
     None
 }
 

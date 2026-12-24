@@ -17,7 +17,8 @@ use tokio::process::Command;
 use tokio::task::JoinSet;
 use tokio::time::{Instant, timeout, timeout_at};
 
-use crate::bar::{CELL, LABEL_WIDTH, LiveBlock, RESET};
+use crate::bar::{CELL, LABEL_WIDTH, RESET};
+use crate::block::LiveBlock;
 
 const MAX_HOPS: usize = 30;
 /// With `REPLY_WAIT`, makes the trace last 15 seconds.

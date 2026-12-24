@@ -31,6 +31,18 @@ cargo install --path . --locked
 
 or `make install-cli`.
 
+Steps that the operating system doesn't support are skipped, and the internet tests always run.
+Two cargo features have macOS-only dependencies. Both are on by default and have no effect on other systems:
+
+- `wifi` shows the Wi-Fi details, using the CoreWLAN bindings.
+- `trace` adds the `speedtest trace` command, using `socket2` and `libc`.
+
+To build without them:
+
+```
+cargo install --path . --locked --no-default-features
+```
+
 ## Usage
 
 ```
@@ -79,8 +91,8 @@ It is not ICMP, so it needs no privileges.
 **Router Ping** is the time to open a TCP connection to the default gateway, which covers only the local network.
 It uses the first of ports 80, 443 and 53 to answer, and a refused connection counts as an answer.
 The gateway comes from `route` on macOS and `/proc/net/route` on Linux.
-If there is no gateway address, as with some VPNs, or the router doesn't answer, the line says so and the exit status is
-still 0.
+If there is no gateway address, as with some VPNs, or on other systems, this step is skipped.
+If the router doesn't answer, the line says so and the exit status is still 0.
 
 Both ping phases start a sample every 100 ms, or when the previous one finishes if that is later.
 They run for at least two seconds and at least `--pings` samples.
