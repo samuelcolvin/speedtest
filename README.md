@@ -1,6 +1,7 @@
 # speedtest
 
 A terminal speed test: the state of your Wi-Fi connection, ping to your router, then internet download, upload and ping.
+`speedtest trace` shows where on the route to the server the delay is.
 
 ```
 Wi-Fi          Wi-Fi 5 (802.11ac)   WPA2 Personal
@@ -36,6 +37,7 @@ or `make install-cli`.
 speedtest                  # nearest M-Lab server, 10 s per throughput phase, 2 s per ping phase
 speedtest --cloudflare     # Cloudflare's speed test endpoints instead
 speedtest --duration 5     # shorter download and upload phases
+speedtest trace            # find the slow hop on the route to the server (macOS only)
 ```
 
 | Flag              | Default | Meaning                                                                          |
@@ -84,12 +86,50 @@ Both ping phases start a sample every 100 ms, or when the previous one finishes 
 They run for at least two seconds and at least `--pings` samples.
 If the first five samples take more than four seconds in total, sampling stops at five.
 
-The bar shows the average speed since the first byte arrived, the same figure M-Lab's own NDT7 clients show.
+The download and upload bars show the average speed since the first byte arrived, the same figure M-Lab's own
+NDT7 clients show.
 Connection setup is excluded, which matters on high-latency links where opening a connection can take seconds.
 The figure settles as the phase runs and ends on the final result, so the bar does not jump when it stops.
 For upload the count is bytes accepted by the socket.
 The socket buffer fills quickly at the start, so early upload readings run high and fall as the test goes on.
 At the deadline the upload waits for the server to finish the exchange, and the bar keeps updating while it does.
+
+## Finding the slow hop
+
+`speedtest trace` shows each router between you and the test server, and how much delay each one adds:
+
+```
+Server         London, GB
+
+Hop  Delay added by this hop        Round trip  Router
+  1  ▰                       +4 ms      4.3 ms  your router (192.168.1.254)
+  2  ▰▰▰▰▰▰▰▰▰▰▰▰▰▰▰▰▰▰▰   +208 ms    215.6 ms  private address (172.16.0.1)  ◀ slowest
+  3  no reply
+  4                          +0 ms    219.5 ms  British Telecommunications (62.172.102.228)
+  5                          +0 ms    212.4 ms  test server, London, GB (195.89.146.24)
+
+Slowest step   +208 ms between your router (192.168.1.254) and private address (172.16.0.1), usually your broadband line
+Packet loss    0% of 52 probes to the server
+```
+
+In a terminal the table updates while the trace runs, which takes 15 seconds.
+Press Ctrl+C to stop sooner and keep the results so far.
+
+A full-width bar is the latency of the whole route, so a bar's length is the share of it that the hop adds.
+The slowest step is red if it adds at least 10 ms.
+Round trip is the median time for a probe to reach that hop and return.
+Add `--cloudflare` to trace the route to Cloudflare instead of M-Lab.
+
+The command sends four rounds of ICMP probes per second, with increasing TTLs, to the server's IPv4 address.
+A probe without a reply after two seconds is counted as lost.
+It is macOS only, where this needs no root.
+Routers often answer probes slowly, or not at all, while forwarding traffic at full speed.
+Added delay is therefore counted only if every later hop shows it too, and packet loss is measured only at the server.
+Times are round trips, so they don't show whether the delay is in the upload or the download direction.
+
+Owner names come from [Team Cymru's IP-to-ASN service](https://www.team-cymru.com/ip-asn-mapping), queried over DNS with
+the first three octets of each public hop address.
+Hostnames come from reverse DNS and are shown when they say more than the address.
 
 ## Development
 

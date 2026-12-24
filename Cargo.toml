@@ -10,7 +10,7 @@ clap = { version = "4", features = ["derive"] }
 futures-util = "0.3"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream", "http2", "json"] }
 serde = { version = "1.0.229", features = ["derive"] }
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync", "signal", "net"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync", "signal", "net", "process"] }
 tokio-tungstenite = { version = "0.30.0", features = ["rustls-tls-webpki-roots"] }
 
 [lints.clippy]
@@ -25,5 +25,7 @@ similar_names = "allow"
 too_many_lines = "allow"
 
 [target.'cfg(target_os = "macos")'.dependencies]
+libc = "0.2.192"
 objc2-core-wlan = "0.3.2"
 objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSEnumerator", "NSSet"] }
+socket2 = "0.6.5"

@@ -3,6 +3,8 @@ mod cloudflare;
 mod mlab;
 mod router;
 #[cfg(target_os = "macos")]
+mod trace;
+#[cfg(target_os = "macos")]
 mod wifi;
 
 use std::future::Future;
@@ -17,6 +19,8 @@ use clap::Parser;
 use futures_util::FutureExt;
 use futures_util::future::BoxFuture;
 use reqwest::Client;
+#[cfg(target_os = "macos")]
+use tokio::task::JoinHandle;
 use tokio::task::JoinSet;
 use tokio::time::MissedTickBehavior;
 
@@ -24,13 +28,13 @@ use bar::{Finished, HiddenCursor, LABEL_WIDTH, LiveLine, SpeedBar, Spinner};
 
 /// Show the Wi-Fi connection and router ping, then measure internet download, upload and ping.
 #[derive(Parser, Debug)]
-#[command(version, about)]
+#[command(version, about, args_conflicts_with_subcommands = true)]
 struct Args {
     /// Test against the nearest M-Lab NDT7 server, the platform behind Google's speed test (default).
-    #[arg(long, conflicts_with = "cloudflare")]
+    #[arg(long, global = true, conflicts_with = "cloudflare")]
     mlab: bool,
     /// Test against Cloudflare's speed test endpoints instead of M-Lab.
-    #[arg(long)]
+    #[arg(long, global = true)]
     cloudflare: bool,
     /// Seconds to run each of the download and upload phases (M-Lab servers stop at 10).
     #[arg(long, default_value_t = 10)]
@@ -41,6 +45,16 @@ struct Args {
     /// Minimum latency samples per ping phase; each phase also runs for at least 2 seconds.
     #[arg(long, default_value_t = 10)]
     pings: usize,
+    #[cfg(target_os = "macos")]
+    #[command(subcommand)]
+    command: Option<Command>,
+}
+
+#[cfg(target_os = "macos")]
+#[derive(clap::Subcommand, Debug)]
+enum Command {
+    /// Show each hop on the route to the test server and the delay it adds, instead of testing speed.
+    Trace,
 }
 
 /// Cloudflare's own speed test runs in the browser, so present the same kind of client it
@@ -119,7 +133,8 @@ async fn main() -> Result<()> {
     // Restored when this guard drops, which covers normal exit and errors; Ctrl-C bypasses
     // drop, so a signal handler restores it explicitly before exiting.
     let _cursor = HiddenCursor::new();
-    tokio::spawn(async {
+    #[cfg_attr(not(target_os = "macos"), allow(unused_variables))]
+    let exit_on_ctrl_c = tokio::spawn(async {
         if tokio::signal::ctrl_c().await.is_ok() {
             if std::io::stdout().is_terminal() {
                 // The cursor is at the start of a live line: step past it and the blank line below.
@@ -129,6 +144,11 @@ async fn main() -> Result<()> {
             std::process::exit(130);
         }
     });
+
+    #[cfg(target_os = "macos")]
+    if let Some(Command::Trace) = args.command {
+        return run_trace(args.cloudflare, &exit_on_ctrl_c).await;
+    }
 
     #[cfg(target_os = "macos")]
     if let Some(wifi) = wifi::Wifi::current(router::default_interface().as_deref()) {
@@ -141,21 +161,7 @@ async fn main() -> Result<()> {
         print_line(ROUTER_PING, &e.to_string());
     }
 
-    // Drawn before building the HTTP client, which can take a moment.
-    let mut spinner = Spinner::new("Server");
-    spinner.tick(LOCATING);
-    let user_agent = if args.cloudflare {
-        BROWSER_USER_AGENT
-    } else {
-        HONEST_USER_AGENT
-    };
-    let client = Client::builder()
-        .user_agent(user_agent)
-        .timeout(Duration::from_secs(60))
-        .build()
-        .context("building HTTP client")?;
-
-    let backend = run_locate(spinner, &client, args.cloudflare).await?;
+    let (client, backend) = connect(args.cloudflare).await?;
 
     let duration = backend.max_duration(Duration::from_secs(args.duration));
     // Download streams are torn down at the deadline; every byte counted has arrived.
@@ -186,27 +192,58 @@ fn print_line(label: &str, text: &str) {
 const ROUTER_PING: &str = "Router Ping";
 const LOCATING: &str = "locating nearest server";
 
-/// Finds the server behind a spinner, then prints where it is.
-async fn run_locate(
-    mut spinner: Spinner,
-    client: &Client,
-    use_cloudflare: bool,
-) -> Result<Backend> {
-    let mut task = tokio::spawn({
+/// Builds the HTTP client and finds the server behind a spinner, then prints where the server is.
+async fn connect(use_cloudflare: bool) -> Result<(Client, Backend)> {
+    // Drawn before building the HTTP client, which can take a moment.
+    let mut spinner = Spinner::new("Server");
+    spinner.tick(LOCATING);
+    let user_agent = if use_cloudflare {
+        BROWSER_USER_AGENT
+    } else {
+        HONEST_USER_AGENT
+    };
+    let client = Client::builder()
+        .user_agent(user_agent)
+        .timeout(Duration::from_secs(60))
+        .build()
+        .context("building HTTP client")?;
+
+    let locate = {
         let client = client.clone();
         async move { Backend::locate(&client, use_cloudflare).await }
-    });
+    };
+    let backend = with_spinner(spinner, LOCATING, locate).await?;
+    print_line("Server", &backend.describe());
+    Ok((client, backend))
+}
+
+/// Finds the server, then traces the route to it. Ctrl+C exits as usual until the trace starts,
+/// and then stops the trace and keeps its results.
+#[cfg(target_os = "macos")]
+async fn run_trace(use_cloudflare: bool, exit_on_ctrl_c: &JoinHandle<()>) -> Result<()> {
+    let (_, backend) = connect(use_cloudflare).await?;
+    let url = reqwest::Url::parse(&backend.ping_url()).context("server url")?;
+    let target = trace::resolve(url.host_str().context("server url has no host")?).await?;
+    exit_on_ctrl_c.abort();
+    trace::run(target, &backend.describe()).await
+}
+
+/// Animates `spinner` until `work` finishes, then erases it.
+async fn with_spinner<T: Send + 'static>(
+    mut spinner: Spinner,
+    detail: &str,
+    work: impl Future<Output = Result<T>> + Send + 'static,
+) -> Result<T> {
+    let mut task = tokio::spawn(work);
     let mut tick = tokio::time::interval(Duration::from_millis(80));
-    let backend = loop {
+    let result = loop {
         tokio::select! {
-            _ = tick.tick() => spinner.tick(LOCATING),
+            _ = tick.tick() => spinner.tick(detail),
             res = &mut task => break res?,
         }
     };
     spinner.clear();
-    let backend = backend?;
-    print_line("Server", &backend.describe());
-    Ok(backend)
+    result
 }
 
 /// Each ping phase samples for at least this long, starting a sample every `PING_INTERVAL`.

@@ -42,7 +42,7 @@ async fn connect(addr: SocketAddr, timeout: Duration) -> Result<()> {
 }
 
 #[cfg(target_os = "macos")]
-fn default_gateway() -> Option<Ipv4Addr> {
+pub fn default_gateway() -> Option<Ipv4Addr> {
     // A VPN's default route has no gateway address, so parsing fails and there is no router.
     route_get_field(&route_get_default()?, "gateway")?
         .parse()
