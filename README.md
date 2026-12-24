@@ -1,12 +1,18 @@
 # speedtest
 
-A terminal speed test: download, upload and ping, with a live bar for each throughput phase.
+A terminal speed test: the state of your Wi-Fi connection, ping to your router, then internet download, upload and ping.
 
 ```
-Server    Dallas, US
-Download  ▰▰▰▰▰▰▰▰▰▰▰▰▰▰▰▰▰▰▰▰▰▰▰▰▰▰▰▰▰▰▰▰▰▰▰▰▰▰▰▰▰▱▱▱▱▱▱▱▱▱    412.5 Mbps  (0–500)
-Upload    ▰▰▰▰▰▰▰▰▰▰▰▰▰▰▰▰▰▰▰▰▰▰▰▰▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱     47.3 Mbps  (0–100)
-Ping      min 12.3 ms   mean 14.1 ms   max 19.8 ms   (10 samples)
+Wi-Fi          Wi-Fi 5 (802.11ac)   WPA2 Personal
+Link rate      866 Mbps
+Channel        36, 5 GHz, 80 MHz wide   (13 of 26 access points seen use it)
+Signal         -41 dBm (excellent)
+Noise          -98 dBm   SNR 57 dB (excellent)
+Router Ping    min 2.9 ms   mean 4.6 ms   max 11.2 ms   (20 samples)
+Server         Dallas, US
+Download       ▰▰▰▰▰▰▰▰▰▰▰▰▰▰▰▰▰▰▰▰▰▰▰▰▰▰▰▰▰▰▰▰▰▰▰▰▰▰▰▰▰▱▱▱▱▱▱▱▱▱    412.5 Mbps  (0–500)
+Upload         ▰▰▰▰▰▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱▱     47.3 Mbps  (0–500)
+Ping           min 12.3 ms   mean 14.1 ms   max 19.8 ms   (20 samples)
 ```
 
 In a terminal, every bar cell is the same `▰` glyph, white for the lit part and gray for the rest.
@@ -27,7 +33,7 @@ or `make install-cli`.
 ## Usage
 
 ```
-speedtest                  # nearest M-Lab server, 10 s per phase, 10 pings
+speedtest                  # nearest M-Lab server, 10 s per throughput phase, 2 s per ping phase
 speedtest --cloudflare     # Cloudflare's speed test endpoints instead
 speedtest --duration 5     # shorter download and upload phases
 ```
@@ -38,9 +44,19 @@ speedtest --duration 5     # shorter download and upload phases
 | `--cloudflare`    | off     | Measure against `speed.cloudflare.com` instead                                   |
 | `--duration SECS` | 10      | Length of each throughput phase; M-Lab servers end the test at 10 s              |
 | `--connections N` | 4       | Parallel streams for Cloudflare; NDT7 is one stream by design                    |
-| `--pings N`       | 10      | Latency samples                                                                  |
+| `--pings N`       | 10      | Minimum samples per ping phase, which also lasts at least 2 seconds              |
 
 ## How it measures
+
+**Wi-Fi** details come from CoreWLAN and are shown on macOS only.
+They are read once at the start, and left out when Wi-Fi is not connected or the default route uses another adapter.
+The network name is not shown, because macOS withholds it from programs without Location Services permission.
+
+- Link rate is the speed the radio has negotiated. It is an upper limit, and real throughput is lower.
+- Channel counts the access points in the system's last scan that use the same primary channel. The scan may be out of
+  date, can include your own router, and lists a router once per network it broadcasts.
+- Signal is rated excellent from -50 dBm, good from -60 dBm, fair from -70 dBm and poor below that.
+- SNR is signal minus noise, rated excellent from 40 dB, good from 25 dB, fair from 15 dB and poor below that.
 
 **M-Lab** runs the servers behind the speed test in Google Search and Google Fiber.
 The CLI asks `locate.measurementlab.net` for the nearest server, which is the location on the `Server` line, then runs
@@ -57,6 +73,15 @@ That is why M-Lab is the default.
 
 **Ping** is an HTTP round trip to the chosen server, repeated on one warm connection after a discarded warm-up request.
 It is not ICMP, so it needs no privileges.
+
+**Router Ping** is the time to open a TCP connection to the default gateway, which covers only the local network.
+It uses the first of ports 80, 443 and 53 to answer, and a refused connection counts as an answer.
+The gateway comes from `route` on macOS and `/proc/net/route` on Linux.
+If there is no gateway address, as with some VPNs, or the router doesn't answer, the line says so and the exit status is
+still 0.
+
+Both ping phases start a sample every 100 ms, or when the previous one finishes if that is later.
+They run for at least two seconds and at least `--pings` samples.
 If the first five samples take more than four seconds in total, sampling stops at five.
 
 The bar shows the average speed since the first byte arrived, the same figure M-Lab's own NDT7 clients show.

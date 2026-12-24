@@ -8,6 +8,8 @@ use std::io::{IsTerminal, Write as _};
 
 const CELL: &str = "▰";
 const WIDTH: usize = 50;
+/// Column width of the label at the start of every output line.
+pub const LABEL_WIDTH: usize = 14;
 const LIT: &str = "\x1b[97m";
 const GRAY: &str = "\x1b[90m";
 const RESET: &str = "\x1b[0m";
@@ -125,7 +127,7 @@ impl SpeedBar {
 
 fn render(label: &str, mbps: f64, max_mbps: u64, tty: bool) -> String {
     let lit = lit_cells(mbps / max_mbps as f64);
-    let mut s = format!("{label:<9} ");
+    let mut s = format!("{label:<LABEL_WIDTH$} ");
     if tty {
         s.push_str(LIT);
         s.push_str(&CELL.repeat(lit));
@@ -251,7 +253,7 @@ impl Spinner {
         let mut out = std::io::stdout().lock();
         draw_live(
             &mut out,
-            &format!("{:<9} {GRAY}{glyph}{detail}{RESET}", self.label),
+            &format!("{:<LABEL_WIDTH$} {GRAY}{glyph}{detail}{RESET}", self.label),
         );
         let _ = out.flush();
     }

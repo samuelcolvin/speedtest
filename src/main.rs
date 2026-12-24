@@ -1,7 +1,11 @@
 mod bar;
 mod cloudflare;
 mod mlab;
+mod router;
+#[cfg(target_os = "macos")]
+mod wifi;
 
+use std::future::Future;
 use std::io::{IsTerminal, Write};
 use std::sync::Arc;
 use std::sync::Mutex;
@@ -10,12 +14,15 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use clap::Parser;
+use futures_util::FutureExt;
+use futures_util::future::BoxFuture;
 use reqwest::Client;
 use tokio::task::JoinSet;
+use tokio::time::MissedTickBehavior;
 
-use bar::{Finished, HiddenCursor, LiveLine, SpeedBar, Spinner};
+use bar::{Finished, HiddenCursor, LABEL_WIDTH, LiveLine, SpeedBar, Spinner};
 
-/// Measure ping, download and upload speed.
+/// Show the Wi-Fi connection and router ping, then measure internet download, upload and ping.
 #[derive(Parser, Debug)]
 #[command(version, about)]
 struct Args {
@@ -31,7 +38,7 @@ struct Args {
     /// Number of parallel connections per phase (Cloudflare only; NDT7 is a single stream).
     #[arg(long, default_value_t = 4)]
     connections: usize,
-    /// Number of latency samples.
+    /// Minimum latency samples per ping phase; each phase also runs for at least 2 seconds.
     #[arg(long, default_value_t = 10)]
     pings: usize,
 }
@@ -112,10 +119,6 @@ async fn main() -> Result<()> {
     // Restored when this guard drops, which covers normal exit and errors; Ctrl-C bypasses
     // drop, so a signal handler restores it explicitly before exiting.
     let _cursor = HiddenCursor::new();
-    // Drawn before building the HTTP client or any networking, so output appears the moment
-    // the CLI starts.
-    let mut spinner = Spinner::new("Server");
-    spinner.tick(LOCATING);
     tokio::spawn(async {
         if tokio::signal::ctrl_c().await.is_ok() {
             if std::io::stdout().is_terminal() {
@@ -127,6 +130,20 @@ async fn main() -> Result<()> {
         }
     });
 
+    #[cfg(target_os = "macos")]
+    if let Some(wifi) = wifi::Wifi::current(router::default_interface().as_deref()) {
+        for (label, text) in wifi.lines() {
+            print_line(label, &text);
+        }
+    }
+    // The internet tests don't depend on the router answering, so carry on if it doesn't.
+    if let Err(e) = run_ping(ROUTER_PING, args.pings, router_probe()).await {
+        print_line(ROUTER_PING, &e.to_string());
+    }
+
+    // Drawn before building the HTTP client, which can take a moment.
+    let mut spinner = Spinner::new("Server");
+    spinner.tick(LOCATING);
     let user_agent = if args.cloudflare {
         BROWSER_USER_AGENT
     } else {
@@ -157,10 +174,16 @@ async fn main() -> Result<()> {
     )
     .await?;
 
-    run_ping(&client, backend.ping_url(), args.pings).await?;
+    run_ping("Ping", args.pings, http_probe(client, backend.ping_url())).await?;
     Ok(())
 }
 
+/// Prints a finished line that needs no live updates.
+fn print_line(label: &str, text: &str) {
+    println!("{label:<LABEL_WIDTH$} {text}");
+}
+
+const ROUTER_PING: &str = "Router Ping";
 const LOCATING: &str = "locating nearest server";
 
 /// Finds the server behind a spinner, then prints where it is.
@@ -182,36 +205,66 @@ async fn run_locate(
     };
     spinner.clear();
     let backend = backend?;
-    println!("{:<9} {}", "Server", backend.describe());
+    print_line("Server", &backend.describe());
     Ok(backend)
 }
+
+/// Each ping phase samples for at least this long, starting a sample every `PING_INTERVAL`.
+const MIN_PING_DURATION: Duration = Duration::from_secs(2);
+const PING_INTERVAL: Duration = Duration::from_millis(100);
 
 /// After this many samples, stop early if sampling has already taken longer than
 /// `SLOW_PING_BUDGET`: a slow link doesn't need ten round trips to characterise it.
 const SLOW_PING_CUTOFF: usize = 5;
 const SLOW_PING_BUDGET: Duration = Duration::from_secs(4);
 
-/// One warm-up request (discarded) then up to `count` timed GETs on the reused connection.
-/// Each sample is pushed to `samples` as it completes so the caller can show running stats.
-async fn http_ping(
+/// Makes a discarded warm-up request, then returns a probe that sends a GET on the same connection.
+async fn http_probe(
     client: Client,
     url: String,
+) -> Result<impl Fn() -> BoxFuture<'static, Result<()>> + Send + Sync + 'static> {
+    let get = move || {
+        let request = client.get(&url);
+        async move {
+            let resp = request.send().await.context("ping request")?;
+            resp.bytes().await.context("ping response body")?;
+            Ok(())
+        }
+        .boxed()
+    };
+    get().await.context("warm-up request")?;
+    Ok(get)
+}
+
+/// Finds the router, then returns a probe that opens a TCP connection to it.
+async fn router_probe()
+-> Result<impl Fn() -> BoxFuture<'static, Result<()>> + Send + Sync + 'static> {
+    let addr = router::locate().await?;
+    Ok(move || router::probe(addr).boxed())
+}
+
+/// Times `probe` until there are `count` samples and `MIN_PING_DURATION` has passed.
+/// Each sample is pushed to `samples` as it completes so the caller can show running stats.
+async fn sample_pings<P, F>(
+    probe: P,
     count: usize,
     samples: Arc<Mutex<Vec<Duration>>>,
-) -> Result<()> {
-    let probe = || client.get(&url).send();
-    probe().await.context("warm-up request")?;
-
+) -> Result<()>
+where
+    P: Fn() -> F,
+    F: Future<Output = Result<()>>,
+{
     let sampling_started = Instant::now();
-    for _ in 0..count {
+    let mut interval = tokio::time::interval(PING_INTERVAL);
+    interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    let mut taken = 0;
+    while taken < count || sampling_started.elapsed() < MIN_PING_DURATION {
+        interval.tick().await;
         let start = Instant::now();
-        let resp = probe().await.context("ping request")?;
-        resp.bytes().await.context("ping response body")?;
-        let taken = {
-            let mut samples = samples.lock().expect("ping samples lock");
-            samples.push(start.elapsed());
-            samples.len()
-        };
+        probe().await?;
+        let elapsed = start.elapsed();
+        samples.lock().expect("ping samples lock").push(elapsed);
+        taken += 1;
         if taken == SLOW_PING_CUTOFF && sampling_started.elapsed() > SLOW_PING_BUDGET {
             break;
         }
@@ -219,29 +272,36 @@ async fn http_ping(
     Ok(())
 }
 
-/// The Ping result line for the samples so far.
-fn ping_line(samples: &[Duration]) -> String {
+/// The result line of a ping phase for the samples so far.
+fn ping_line(label: &str, samples: &[Duration]) -> String {
     let ms = |d: &Duration| d.as_secs_f64() * 1000.0;
     let min = samples.iter().min().map_or(0.0, ms);
     let max = samples.iter().max().map_or(0.0, ms);
     let mean = samples.iter().map(ms).sum::<f64>() / samples.len().max(1) as f64;
     let plural = if samples.len() == 1 { "" } else { "s" };
     format!(
-        "{:<9} min {min:.1} ms   mean {mean:.1} ms   max {max:.1} ms   ({} sample{plural})",
-        "Ping",
+        "{label:<LABEL_WIDTH$} min {min:.1} ms   mean {mean:.1} ms   max {max:.1} ms   ({} sample{plural})",
         samples.len()
     )
 }
 
-/// Runs the latency phase: a spinner until the first sample, then the min/mean/max line
-/// redrawn as each further sample arrives.
-async fn run_ping(client: &Client, url: String, count: usize) -> Result<()> {
+/// Runs a ping phase: a spinner while `setup` prepares the probe and until the first sample,
+/// then the min/mean/max line redrawn as each further sample arrives.
+async fn run_ping<S, P, F>(label: &'static str, count: usize, setup: S) -> Result<()>
+where
+    S: Future<Output = Result<P>> + Send + 'static,
+    P: Fn() -> F + Send + Sync + 'static,
+    F: Future<Output = Result<()>> + Send,
+{
     let samples = Arc::new(Mutex::new(Vec::with_capacity(count)));
-    let mut spinner = Spinner::new("Ping");
+    let mut spinner = Spinner::new(label);
     let line = LiveLine::new();
     spinner.tick("");
 
-    let mut task = tokio::spawn(http_ping(client.clone(), url, count, samples.clone()));
+    let mut task = tokio::spawn({
+        let samples = samples.clone();
+        async move { sample_pings(setup.await?, count, samples).await }
+    });
     let mut tick = tokio::time::interval(Duration::from_millis(80));
     let result = loop {
         tokio::select! {
@@ -250,7 +310,7 @@ async fn run_ping(client: &Client, url: String, count: usize) -> Result<()> {
                 if samples.is_empty() {
                     spinner.tick("");
                 } else {
-                    line.update(&ping_line(&samples));
+                    line.update(&ping_line(label, &samples));
                 }
             }
             res = &mut task => break res?,
@@ -261,7 +321,7 @@ async fn run_ping(client: &Client, url: String, count: usize) -> Result<()> {
         spinner.clear();
         return result;
     }
-    line.finish(&ping_line(&samples));
+    line.finish(&ping_line(label, &samples));
     result
 }
 
@@ -364,8 +424,8 @@ mod tests {
     fn ping_line_counts_samples() {
         let one = [Duration::from_millis(12)];
         assert_eq!(
-            ping_line(&one),
-            "Ping      min 12.0 ms   mean 12.0 ms   max 12.0 ms   (1 sample)"
+            ping_line("Ping", &one),
+            "Ping           min 12.0 ms   mean 12.0 ms   max 12.0 ms   (1 sample)"
         );
         let three = [
             Duration::from_millis(10),
@@ -373,8 +433,8 @@ mod tests {
             Duration::from_millis(30),
         ];
         assert_eq!(
-            ping_line(&three),
-            "Ping      min 10.0 ms   mean 20.0 ms   max 30.0 ms   (3 samples)"
+            ping_line(ROUTER_PING, &three),
+            "Router Ping    min 10.0 ms   mean 20.0 ms   max 30.0 ms   (3 samples)"
         );
     }
 }
