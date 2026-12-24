@@ -143,6 +143,12 @@ Owner names come from [Team Cymru's IP-to-ASN service](https://www.team-cymru.co
 the first three octets of each public hop address.
 Hostnames come from reverse DNS and are shown when they say more than the address.
 
+## Certificates
+
+HTTPS and WebSocket connections trust the operating system's certificate store, and no certificates are compiled in.
+On Linux this needs the CA certificates package, usually `ca-certificates`, which minimal containers often leave out.
+Set `SSL_CERT_FILE` or `SSL_CERT_DIR` to use other certificates instead of the system's.
+
 ## Development
 
 ```
